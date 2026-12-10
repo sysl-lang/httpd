@@ -17,6 +17,6 @@ main(args: []string)
 
     on_signal(srv, libuv.SIGINT).expect("a SIGINT watcher")
     on_signal(srv, libuv.SIGTERM).expect("a SIGTERM watcher")
-    print(s"httpd on port ${srv.port()}, serving $root")
+    println(s"httpd on port ${srv.port()}, serving $root")
     lp.run()
-    print("httpd: shut down")
+    println("httpd: shut down")

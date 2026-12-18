@@ -7,6 +7,8 @@ github.com/sysl-lang/libuv v0.1.17 sha256:f617f65ad73a9599f4f585261f85faeace2c9e
 github.com/sysl-lang/libuv v0.1.20 sha256:321384db13e72c905249f318e0be102d3fef7580b203880833546bec6857a5aa
 github.com/sysl-lang/libuv v0.1.21 sha256:355da6217ec5833bd3332beb3d1f2a863d737f2eb3ae85745205a12c7b92c571
 github.com/sysl-lang/libuv v0.1.22 sha256:559fcca3844edc1fffd4032c97b3fe9dd8e1cda26178d94f277b4f7dae78fe9f
+github.com/sysl-lang/libuv v0.1.23 sha256:b4f9e554851e2c634f49041ef02d1bd349cab9c97b8738c5f1eee5ffe9ae48b6
 github.com/sysl-lang/llhttp v0.2.4 sha256:1a5c71db74194cd19f827124d00d5cd74509349fb1bf81215fa0f1f13b774072
 github.com/sysl-lang/llhttp v0.2.5 sha256:818905ee2d5835cca5d4b6fcc3cff15cf0548432482bfd6259ec4cba330bb84e
 github.com/sysl-lang/llhttp v0.2.6 sha256:12473543da64b2b6d44f1a175eea0b85ea2c584950943c418d1c65b4b995b255
+github.com/sysl-lang/llhttp v0.2.7 sha256:f32c9e08d22e6295da81af73a805d3016825cb66f12945d84d9831d4b95967be

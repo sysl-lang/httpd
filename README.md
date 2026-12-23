@@ -117,6 +117,9 @@ handler is done, and learns that the client has gone only by writing to it.
 | `half_close_grace` | 1 s | for a waiting handler once the client has closed its sending half |
 | `shutdown_grace` | 10 s | for the requests being answered when `shutdown` is called |
 
+`serve` has the process ignore `SIGPIPE`, which a client that hangs up while it is being answered
+raises, and which would otherwise end the program.
+
 `srv.shutdown()` stops accepting and lets the requests being answered finish; `on_signal` does it for
 a signal. A server with long polls wants a short `shutdown_grace`, or a handler that looks at
 `srv.stopping`. `srv.stop()` waits for nothing.

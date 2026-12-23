@@ -210,12 +210,17 @@ private hang_up_all(peers: Buf[&Peer])
 
 /** Listen on `addr` and start accepting on `lp`, whose driver `io` is, answering every request with
  * `handler`.
+ *
+ * `SIGPIPE` is ignored in this process from here on. A client that hangs up while it is being answered
+ * raises it, and what it does unless it is ignored is end the program.
  */
 serve(io: &Uv, lp: &Loop[Uv], addr: libuv.Address, handler: Handler,
       cfg: Config = Config()) -> Result[&Server, ServeError]
     val l = io.listen(addr, 1024) match
         Ok(l) -> l
         Err(e) -> return Err(if e.code == libuv.EADDRINUSE then AddressInUse else Failed(e))
+
+    libuv.ignore_sigpipe()
 
     val srv: &Server = Server(lp, io, l, handler, cfg, buf(), 0, false, 0, buf(), None)
 

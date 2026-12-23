@@ -385,6 +385,14 @@ port_taken()
     other.shutdown()
     finish(r)
 
+@test("a server's process outlives a broken pipe, and goes on answering")
+broken_pipe()
+    val r = waiting_rig(seen())
+
+    libuv.kill(libuv.pid(), libuv.SIGPIPE).expect("a signal to this process")
+    assert_eq(ask(r, get("/first", true)), ok("/first", true))
+    finish(r)
+
 @test("an address that is not this machine's fails, and not as a taken one")
 address_not_ours()
     val io = uv()

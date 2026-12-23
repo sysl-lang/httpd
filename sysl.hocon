@@ -1,8 +1,16 @@
-// An HTTP/1.1 server: kairos's libuv driver for the sockets and the tasks, llhttp for the parsing.
+// An HTTP/1.1 server as a library, `sh.sysl.httpd`, and a program over it, `bin/httpd.sysl`: kairos's
+// libuv driver for the sockets and the tasks, llhttp for the parsing.
+//
+// This is the block a consumer writes to reach this package:
+//
+//     dependencies {
+//       httpd  { git = "github.com/sysl-lang/httpd", version = "0.2.0" }
+//       kairos { git = "github.com/sysl-lang/kairos", version = "0.1.21", features = [uv] }
+//     }
 package {
   name    = "httpd"
-  version = "0.1.4"
-  sysl    = "0.21.0"
+  version = "0.2.0"
+  sysl    = "0.22.0"
 }
 
 optimization = "2"

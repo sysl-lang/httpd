@@ -1,0 +1,49 @@
+module sh.sysl.httpd.demo
+@requires(posix)
+
+// The routes the `httpd` program serves, and an example of a handler: one that answers at once, one
+// that echoes a body, one that waits on a timer and one that waits for a file.
+
+import sh.sysl.httpd.{Handler, Request, Response, response}
+import sh.sysl.kairos.Loop
+import sh.sysl.kairos.uv.Uv
+import sysl.text.{parse_int, Search}
+import sysl.time.millis
+
+/** The demo routes, with `GET /static/<file>` read from the directory `root`. */
+routes(io: &Uv, lp: &Loop[Uv], root: string) -> Handler = (r) -> route(io, lp, root, r)
+
+private async route(io: &Uv, lp: &Loop[Uv], root: string, r: &Request) -> Response
+    val path = r.path
+
+    if path == "/"
+        if r.method != "GET" then return response(405)
+        return response(200, "Hello, world!\n".bytes)
+
+    if path == "/echo"
+        if r.method != "POST" then return response(405)
+        return response(200, r.body)
+
+    if path == "/sleep"
+        if r.method != "GET" then return response(405)
+
+        val ms = parse_int(r.param("ms").unwrap_or("")) match
+            Ok(n) if n >= 0 && n <= 60000 -> n
+            _ -> return response(400, "ms must be 0 to 60000\n".bytes)
+
+        await lp.sleep(millis(long(ms)))
+        return response(200, "slept\n".bytes)
+
+    if path.starts_with("/static/")
+        if r.method != "GET" then return response(405)
+
+        val name = path[8..<path.bytes.len]
+
+        if name.bytes.len == 0 || name.contains("/") || name.starts_with(".") then return response(404)
+
+        return (await io.read_file(root + "/" + name)) match
+            Ok(b) -> response(200, b)
+            Err(_) -> response(404)
+
+    response(404)
+end route

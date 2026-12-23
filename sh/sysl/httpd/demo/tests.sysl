@@ -1,9 +1,11 @@
+module sh.sysl.httpd.demo
 @tests
 
 // The server end to end, in process: each test starts one on a port the kernel chooses and drives it
 // with clients that are tasks on the same loop, writing raw bytes and asserting the exact bytes that
 // come back. Nothing in a response depends on the clock, so every answer is compared whole.
 
+import sh.sysl.httpd.{Server, Config, serve, on_signal}
 import sh.sysl.kairos.{Loop, Driver, event_loop}
 import sh.sysl.kairos.uv.{Uv, uv, Connection}
 import sh.sysl.libuv
@@ -18,11 +20,11 @@ private struct Rig
     lp: &Loop[Uv]
     srv: &Server
 
-private rig(cfg: Config = config("static")) -> Rig
+private rig(cfg: Config = Config(), root: string = "static") -> Rig
     val io = uv()
     val lp = event_loop(io)
 
-    Rig(io, lp, serve(io, lp, local(0), cfg).expect("serving"))
+    Rig(io, lp, serve(io, lp, local(0), routes(io, lp, root), cfg).expect("serving"))
 
 // Shut the server down and run the loop dry: every connection must have left the table and nothing
 // may be left on libuv's loop.
@@ -233,7 +235,7 @@ dribbled()
 
 @test("a client that dribbles its request is cut off with 408: bytes arriving do not move the deadline")
 slowloris()
-    val r = rig(Config("static", millis(100), 1048576, 100))
+    val r = rig(Config(millis(100), 1048576, 100))
     val start = r.io.now()
 
     assert_eq(r.lp.block_on(exchange(r, ["GET / HTTP/1.1\r\n", "Ho", "s", "t"], millis(30))).expect("ran"),
@@ -250,9 +252,9 @@ slowloris()
 // is still reading, because the task `lp.timeout` was handed stays alive until the match over the
 // timeout's result ends, rather than being released when the timeout returned.
 @test("a client still sending after its 408 can finish writing",
-      ignore: "sysl: an async fn's parameters are released when its task is dropped, not at its return")
+      ignore: "sysl: a task passed on by a plain function to an async one is released with the caller's match, not when the async one returns")
 slowloris_still_sending()
-    val r = rig(Config("static", millis(100), 1048576, 100))
+    val r = rig(Config(millis(100), 1048576, 100))
 
     assert_eq(r.lp.block_on(exchange(r, ["GET / HTTP/1.1\r\n", "Ho", "s", "t", ":", " "], millis(30)))
                   .expect("ran"),
@@ -261,7 +263,7 @@ slowloris_still_sending()
 
 @test("an idle keep-alive connection is closed after the timeout")
 idle_timeout()
-    val r = rig(Config("static", millis(80), 1048576, 100))
+    val r = rig(Config(millis(80), 1048576, 100))
 
     assert_eq(r.lp.block_on(idle_client(r)).expect("ran"),
               ok("Hello, world!\n", false) + status("408 Request Timeout"))
@@ -275,7 +277,7 @@ private async idle_client(r: Rig) -> string
 
 @test("a body over the limit is 413, whether it says so up front or arrives chunked")
 body_limit()
-    val r = rig(Config("static", millis(10000), 16, 100))
+    val r = rig(Config(millis(10000), 16, 100))
 
     assert_eq(ask(r, ["POST /echo HTTP/1.1\r\nContent-Length: 20\r\n\r\n01234567890123456789"]),
               status("413 Content Too Large"))
@@ -336,7 +338,7 @@ vanished_mid_answer()
     for i in 0..<(8 * 1048576) do big.push(u8(i % 251))
     write_bytes("/tmp/httpd-test-big.bin", big.view()).expect("the fixture written")
 
-    val r = rig(config("/tmp"))
+    val r = rig(root = "/tmp")
 
     for i in 0..<5
         r.lp.block_on(read_a_little(r)).expect("ran")
@@ -358,7 +360,7 @@ private async read_a_little(r: Rig)
 
 @test("connections over the cap are answered 503 and closed")
 connection_cap()
-    val r = rig(Config("static", millis(10000), 1048576, 2))
+    val r = rig(Config(millis(10000), 1048576, 2))
 
     r.lp.block_on(over_the_cap(r)).expect("ran")
     assert_eq(r.srv.turned_away, 1)

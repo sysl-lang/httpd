@@ -1,0 +1,247 @@
+module sh.sysl.httpd
+@requires(posix)
+
+// What a handler is given and what it answers.
+
+import sh.sysl.llhttp
+import sh.sysl.llhttp.Header
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{percent_decode_string, Component, Form}
+import sysl.text.{from_utf8_lossy, is_utf8, Search, Text}
+
+/** One whole request. It is the handler's own copy, so it may be kept for as long as it is wanted.
+ *
+ * The target and the header values are text: a byte sequence in them that is not UTF-8 has been
+ * replaced by U+FFFD. The body is the bytes that were sent.
+ */
+struct Request
+    /** The method as it was sent: `GET`, `POST`. */
+    method: string
+
+    /** The request target as it was sent, neither decoded nor split. */
+    target: string
+
+    /** The headers in the order they arrived, each name spelled as it arrived. */
+    headers: Buf[Header]
+
+    /** The whole body, with any chunked coding undone; empty when there was none. */
+    body: []const u8
+
+    /** The minor HTTP version: 1 for HTTP/1.1, 0 for HTTP/1.0. */
+    minor: u8
+
+    private[httpd] keep_alive: bool
+
+    /** The path, still percent-encoded: the target up to its `?`, without the scheme and host that a
+     * request made through a proxy carries.
+     */
+    path -> string = split_target(self.target).0
+
+    /** What follows the target's first `?`, still percent-encoded, or `""` when nothing does. */
+    query -> string = split_target(self.target).1
+
+    /** The path with its percent-escapes undone, or `None` when an escape is malformed or the result
+     * is not UTF-8.
+     *
+     * **An escape can spell anything**, a `/`, a `..` or a NUL among them, so whoever opens a file by
+     * this checks this and not `path`.
+     */
+    decoded_path -> Option[string] = percent_decode_string(self.path.bytes, Component).ok()
+
+    /** The value of the query's first parameter called `name`, decoded as a form is: `+` is a space
+     * and `%XX` a byte. A parameter with no `=` has the value `""`. `None` when there is no such
+     * parameter or its value is malformed.
+     */
+    param(self, name: string) -> Option[string]
+        for pair in self.query.split("&")
+            val at = pair.index_of("=").unwrap_or(pair.bytes.len)
+
+            if percent_decode_string(pair[0..<at].bytes, Form).ok() == Some(name)
+                if at == pair.bytes.len then return Some("")
+                return percent_decode_string(pair[at + 1..<pair.bytes.len].bytes, Form).ok()
+
+        None
+    end param
+
+    /** The value of the first header called `name`, whatever its case. */
+    header(self, name: string) -> Option[string]
+        for h in self.headers.view()
+            if h.name.eq_fold(name) then return Some(h.value)
+
+        None
+end Request
+
+/** An answer: a status, headers and a body.
+ *
+ * **The server writes the framing.** `Content-Length` and `Connection` are its own, so a handler's
+ * `Content-Length` and `Transfer-Encoding` are left out; a handler's `Connection: close` closes the
+ * connection after the answer, and any other `Connection` is left out. The answer to a `HEAD` says how
+ * long the body is and does not send it, and a 204 or a 304 has no body.
+ *
+ * **What cannot be sent is a 500 with nothing in it**: a status outside 200 to 999, a header name that
+ * is not a token, or a header value holding a CR, an LF or a NUL, which would let whoever chose
+ * the value write headers of their own.
+ */
+struct Response
+    status: int
+    headers: Buf[Header]
+    body: []const u8
+
+    /** This answer with one more header, after the ones it has. */
+    header(self, name: string, value: string) -> Response
+        val all = self.headers.copy()
+
+        all.push(Header(name, value))
+        Response(self.status, all, self.body)
+end Response
+
+/** An answer of `status` holding `body`, with no headers of its own. */
+response(status: int, body: []const u8 = []) -> Response = Response(status, buf(), body)
+
+/** An answer holding `body` as `text/plain` in UTF-8. */
+text(body: string, status: int = 200) -> Response =
+    response(status, body.bytes).header("Content-Type", "text/plain; charset=utf-8")
+
+// The parser's request is borrowed for its callback, so everything in it that is not a string already
+// is copied. A connection that asked to become another protocol is not kept: the server answers the
+// request as HTTP, and the parser is done once it has seen an upgrade.
+private[httpd] copy_of(r: &llhttp.Request) -> &Request
+    val headers: Buf[Header] = buf()
+
+    for h in r.headers.view() do headers.push(Header(h.name, whole_text(h.value)))
+
+    Request(r.method, whole_text(r.target), headers, r.body.copy().view(), r.minor,
+            r.keep_alive && !r.upgrade)
+
+// The parser's strings hold whatever bytes arrived, and cutting one that is not UTF-8 can trap.
+private whole_text(s: string) -> string = if is_utf8(s.bytes) then s else from_utf8_lossy(s.bytes)
+
+private split_target(target: string) -> (string, string)
+    val n = target.bytes.len
+    val from = path_start(target)
+    val cut = target.index_of_from("?", from).unwrap_or(n)
+    val path = if from == cut && from > 0 then "/" else target[from..<cut]
+
+    (path, if cut < n then target[cut + 1..<n] else "")
+
+// Where the path begins: at 0, or in `http://host/path` after the host.
+private path_start(target: string) -> usize
+    if target.starts_with("/") then return 0
+
+    val n = target.bytes.len
+    val host = target.index_of("://") match
+        Some(i) -> i + 3
+        None -> return 0
+
+    val slash = target.index_of_from("/", host).unwrap_or(n)
+    val mark = target.index_of_from("?", host).unwrap_or(n)
+
+    if slash < mark then slash else mark
+end path_start
+
+/** Write `r` to `out` as the answer to `q`, and say whether the connection ends after it. */
+private[httpd] put(out: Buf[u8], q: &Request, r: Response, stopping: bool) -> bool
+    if !sendable(r) then return put(out, q, response(500), stopping)
+
+    val bodiless = r.status == 204 || r.status == 304
+    var closing = !q.keep_alive || stopping
+
+    for h in r.headers.view()
+        if h.name.eq_fold("Connection") && h.value.eq_fold("close") then closing = true
+
+    out.extend(s"HTTP/1.1 ${r.status} ${reason(r.status)}\r\n".bytes)
+
+    if !bodiless then out.extend(s"Content-Length: ${r.body.len}\r\n".bytes)
+
+    if closing
+        out.extend("Connection: close\r\n".bytes)
+    else if q.minor == 0
+        out.extend("Connection: keep-alive\r\n".bytes)
+
+    for h in r.headers.view()
+        if !is_framing(h.name)
+            out.extend(h.name.bytes)
+            out.extend(": ".bytes)
+            out.extend(h.value.bytes)
+            out.extend("\r\n".bytes)
+
+    out.extend("\r\n".bytes)
+
+    if !bodiless && q.method != "HEAD" then out.extend(r.body)
+
+    closing
+end put
+
+private is_framing(name: string) -> bool =
+    name.eq_fold("Content-Length") || name.eq_fold("Transfer-Encoding") || name.eq_fold("Connection")
+
+private sendable(r: Response) -> bool
+    if r.status < 200 || r.status > 999 then return false
+
+    for h in r.headers.view()
+        if h.name.bytes.len == 0 then return false
+
+        for b in h.name.bytes
+            if !is_token(b) then return false
+
+        for b in h.value.bytes
+            if b == 13 || b == 10 || b == 0 then return false
+
+    true
+end sendable
+
+// RFC 9110's `tchar`, the bytes a header's name is made of.
+private is_token(b: u8) -> bool
+    val letter = (b >= u8('a') && b <= u8('z')) || (b >= u8('A') && b <= u8('Z'))
+
+    letter || (b >= u8('0') && b <= u8('9')) || "!#$%&'*+-.^_`|~".bytes.index_of_byte(b).is_some()
+
+/** The standard phrase for a status, or `""` for one that has none. */
+reason(status: int) -> string = status match
+    200 -> "OK"
+    201 -> "Created"
+    202 -> "Accepted"
+    203 -> "Non-Authoritative Information"
+    204 -> "No Content"
+    205 -> "Reset Content"
+    206 -> "Partial Content"
+    300 -> "Multiple Choices"
+    301 -> "Moved Permanently"
+    302 -> "Found"
+    303 -> "See Other"
+    304 -> "Not Modified"
+    307 -> "Temporary Redirect"
+    308 -> "Permanent Redirect"
+    400 -> "Bad Request"
+    401 -> "Unauthorized"
+    402 -> "Payment Required"
+    403 -> "Forbidden"
+    404 -> "Not Found"
+    405 -> "Method Not Allowed"
+    406 -> "Not Acceptable"
+    407 -> "Proxy Authentication Required"
+    408 -> "Request Timeout"
+    409 -> "Conflict"
+    410 -> "Gone"
+    411 -> "Length Required"
+    412 -> "Precondition Failed"
+    413 -> "Content Too Large"
+    414 -> "URI Too Long"
+    415 -> "Unsupported Media Type"
+    416 -> "Range Not Satisfiable"
+    417 -> "Expectation Failed"
+    421 -> "Misdirected Request"
+    422 -> "Unprocessable Content"
+    426 -> "Upgrade Required"
+    428 -> "Precondition Required"
+    429 -> "Too Many Requests"
+    431 -> "Request Header Fields Too Large"
+    451 -> "Unavailable For Legal Reasons"
+    500 -> "Internal Server Error"
+    501 -> "Not Implemented"
+    502 -> "Bad Gateway"
+    503 -> "Service Unavailable"
+    504 -> "Gateway Timeout"
+    505 -> "HTTP Version Not Supported"
+    _ -> ""
+end reason

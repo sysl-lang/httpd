@@ -1,0 +1,408 @@
+module sh.sysl.httpd
+@requires(posix)
+
+// The server: one task accepting, and one task per connection reading requests off it, having the
+// handler answer them in order, and deciding when the connection ends.
+//
+//     val io = uv()
+//     val lp = event_loop(io)
+//     val srv = serve(io, lp, ip4("127.0.0.1", 8080)?, answer)?
+//
+//     on_signal(srv, libuv.SIGINT)?
+//     lp.run()
+//
+//     async answer(r: &Request) -> Response =
+//         if r.path == "/" then text("Hello, world!\n") else response(404)
+//
+// **A connection reads, parses, then answers.** llhttp is fed whatever one read returned, so a
+// request split across reads is assembled across them and several pipelined requests in one read
+// all complete in that one feed. The parser's callback cannot await, so it only files each request
+// in the connection's inbox; the task then has the inbox answered in order, and writes the answers of
+// the batch in one write.
+//
+// **A handler that waits holds up nobody else.** Its connection's task waits with it, and goes on
+// reading meanwhile, which is how it hears that the client has gone and drops the handler's task. The
+// answers made before it in the same batch are written before the wait and not after it.
+//
+// **Every way a connection ends goes through one `defer`**, so a task cancelled by being dropped, a
+// peer that vanished mid-write and an ordinary `Connection: close` all leave the server's table of
+// connections the same way.
+
+import sh.sysl.kairos.{Loop, Timer}
+import sh.sysl.kairos.uv.{Uv, Listener, Connection}
+import sh.sysl.libuv
+import sh.sysl.libuv.Handle
+import sh.sysl.llhttp.{requests, Limits, Refusal, Malformed, BodyTooLarge, HeadTooLarge}
+import sysl.buf.{Buf, buf}
+import sysl.time.{Duration, millis}
+
+/** What answers a request: a function making the task whose result is the answer. An `async` function
+ * of a `&Request` is one, and so is a closure that calls one with more arguments.
+ *
+ * The task may wait for as long as it likes, and the server sets it no limit. **It is dropped, which
+ * runs its `defer`s, when nobody is left to answer**: the client has gone, or the server was stopped.
+ */
+type Handler = &Fn(&Request) -> Task[Response]
+
+/** What a server is willing to do for a client. Every field has a default. */
+struct Config
+    /** How long a client has to send a whole request, counted from the end of the previous answer
+     * (or from the connection). A client that dribbles bytes does not move it. */
+    request_timeout: Duration = millis(10000)
+
+    /** The largest request body held; one larger is answered 413. */
+    body_limit: usize = 1048576
+
+    /** The most connections served at once; one more is answered 503 and closed. */
+    max_connections: usize = 10000
+
+    /** The most bytes of request line and headers held; more is answered 431. */
+    head_limit: usize = 8192
+
+    /** How long a waiting handler goes on once its client has closed its sending half. That is what a
+     * client that has gone looks like, and also one that has finished sending and still wants its
+     * answer, so the answer has this long to be ready. */
+    half_close_grace: Duration = millis(1000)
+
+    /** How long `shutdown` lets the requests being answered go on before it stops them. */
+    shutdown_grace: Duration = millis(10000)
+end Config
+
+/** Why a server could not start. */
+enum ServeError derives Eq
+    /** Something else is listening on the address, so another port may do. */
+    AddressInUse
+
+    /** Anything else. */
+    Failed(error: libuv.Error)
+
+impl Display for ServeError
+    display(self, out: *Writer, fmt: FormatSpec) = self match
+        AddressInUse -> display_str("the address is already in use", out, fmt)
+        Failed(e) -> e.display(out, fmt)
+
+private struct Inbox
+    reqs: Buf[&Request]
+
+// What a connection waits for while a handler does: the handler's task being woken, the watch on the
+// client being woken, the client's grace running out, or the connection being hung up. Each only
+// leaves its mark, and the connection's own task acts on it, so none of them can drop a task that is
+// in the middle of a step.
+private struct Bell
+    handler: bool
+    watch: bool
+    expired: bool
+    hung_up: bool
+    waiter: Option[&Fn() -> unit]
+
+    ring(*self) = self.waiter.take() match
+        Some(w) -> w()
+        None -> ()
+
+    marked(self) -> bool = self.handler || self.watch || self.expired || self.hung_up
+
+    arm(*self, w: &Fn() -> unit)
+        if self.marked() then w() else self.waiter = Some(w)
+end Bell
+
+/** One open connection, as the server's table holds it. */
+private[httpd] struct Peer
+    conn: &Connection
+    id: long
+
+    /** Whether the connection is between having read a request and having answered it. */
+    busy: bool
+
+    private bell: &Bell
+
+    // What the client sent while a handler was waiting, for the parser once it has answered.
+    private early: Buf[u8]
+
+    // Whether the client has closed its sending half.
+    private ended: bool
+
+    // Close the connection, dropping the handler that is answering it if one is waiting.
+    private hang_up(*self)
+        self.bell.hung_up = true
+        self.conn.close()
+        self.bell.ring()
+end Peer
+
+/** A running server. */
+struct Server
+    private lp: &Loop[Uv]
+    private io: &Uv
+    private l: &Listener
+    private handler: Handler
+    private cfg: Config
+    private peers: Buf[&Peer]
+    private next_id: long
+
+    /** Whether `shutdown` has been called. */
+    stopping: bool
+
+    /** Connections turned away because the table was full. */
+    turned_away: long
+
+    private watchers: Buf[&libuv.Signal]
+    private grace: Option[Timer]
+
+    /** The port the listener holds, which is the one the kernel chose for a port of 0. */
+    port(self) -> int = self.l.port().expect("a listening port")
+
+    /** How many connections are open. */
+    open(self) -> usize = self.peers.len()
+
+    /** Stop: accept nothing more, close every idle connection, and let every connection that is
+     * answering a request finish that answer and then close, for up to `Config.shutdown_grace`. The
+     * loop ends once the last one has. A handler with a long wait can look at `stopping` to end it
+     * early. */
+    shutdown(*self)
+        if self.stopping then return
+
+        self.stopping = true
+        self.l.close()
+
+        for w in self.watchers.view() do w.close()
+
+        for p in self.peers.copy()
+            if !p.busy then p.hang_up()
+
+        // Cancelled when the last connection goes, so it neither keeps the loop alive nor holds the
+        // server past that.
+        if self.peers.len() > 0
+            val peers = self.peers
+
+            self.grace = Some(self.lp.after(self.cfg.shutdown_grace, (l) -> hang_up_all(peers)))
+    end shutdown
+
+    /** Stop at once: `shutdown`, without waiting for the requests being answered. Their connections
+     * are closed and their handlers' tasks dropped. */
+    stop(*self)
+        self.shutdown()
+        hang_up_all(self.peers)
+
+    private admit(*self, conn: &Connection) -> &Peer
+        val bell: &Bell = Bell(false, false, false, false, None)
+        val p: &Peer = Peer(conn, self.next_id, false, bell, buf(), false)
+
+        self.next_id += 1
+        self.peers.push(p)
+        p
+
+    private forget(*self, p: &Peer)
+        p.conn.close()
+
+        for i in 0..<self.peers.len()
+            if self.peers[i].id == p.id
+                self.peers.remove(i)
+                break
+
+        if self.peers.len() == 0
+            self.grace.take() match
+                Some(t) -> self.lp.cancel(t)
+                None -> ()
+    end forget
+end Server
+
+private hang_up_all(peers: Buf[&Peer])
+    for p in peers.copy() do p.hang_up()
+
+/** Listen on `addr` and start accepting on `lp`, whose driver `io` is, answering every request with
+ * `handler`.
+ */
+serve(io: &Uv, lp: &Loop[Uv], addr: libuv.Address, handler: Handler,
+      cfg: Config = Config()) -> Result[&Server, ServeError]
+    val l = io.listen(addr, 1024) match
+        Ok(l) -> l
+        Err(e) -> return Err(if e.code == libuv.EADDRINUSE then AddressInUse else Failed(e))
+
+    val srv: &Server = Server(lp, io, l, handler, cfg, buf(), 0, false, 0, buf(), None)
+
+    lp.spawn(accept_loop(lp, srv))
+    Ok(srv)
+end serve
+
+/** Shut `srv` down gracefully the first time `signum` arrives. */
+on_signal(srv: &Server, signum: i32) -> Result[unit, libuv.Error]
+    val sig = libuv.signal(srv.io.on_loop())?
+
+    sig.start_once(signum, (n) -> srv.shutdown())?
+    srv.watchers.push(sig)
+    Ok(())
+
+private async accept_loop(lp: &Loop[Uv], srv: &Server)
+    loop
+        val conn = (await srv.l.accept()) match
+            Ok(c) -> c
+            Err(_) -> return
+
+        if srv.peers.len() >= srv.cfg.max_connections
+            srv.turned_away += 1
+            lp.spawn(turn_away(lp, conn))
+        else
+            lp.spawn(session(lp, srv, srv.admit(conn)))
+
+// A connection over the cap is still answered, so the client learns why rather than seeing a reset.
+private async turn_away(lp: &Loop[Uv], conn: &Connection)
+    await lp.timeout(millis(100), conn.read())
+    _ = await conn.write(status_only(503).bytes)
+    await linger(lp, conn)
+    conn.close()
+
+// What a client gets after an answer that ends the connection: whatever it was still sending is
+// read and dropped for a moment before the close, so the close is not a reset that loses the answer.
+private async linger(lp: &Loop[Uv], conn: &Connection)
+    for i in 0..<16
+        val more = (await lp.timeout(millis(50), conn.read())) match
+            Some(Ok(b)) -> b.len > 0
+            _ -> false
+
+        if !more then return
+
+private async session(lp: &Loop[Uv], srv: &Server, p: &Peer)
+    defer srv.forget(p)
+
+    val conn = p.conn
+    val inbox: &Inbox = Inbox(buf())
+    var rq = requests((r) -> inbox.reqs.push(copy_of(r)), Limits(srv.cfg.head_limit, srv.cfg.body_limit))
+    var deadline = lp.now() + srv.cfg.request_timeout
+
+    loop
+        var bytes: []const u8 = []
+
+        if p.early.len() > 0
+            bytes = p.early.view()
+            p.early = buf()
+        else if p.ended
+            return
+        else
+            (await lp.timeout(deadline - lp.now(), conn.read())) match
+                None ->
+                    _ = await conn.write(status_only(408).bytes)
+                    await linger(lp, conn)
+                    return
+                Some(Err(_)) -> return
+                Some(Ok(b)) -> bytes = b
+
+        if bytes.len == 0
+            return
+
+        p.busy = true
+
+        val fed = rq.feed(bytes)
+        val out: Buf[u8] = buf()
+        var close = false
+
+        for r in inbox.reqs.view()
+            (await attend(srv, p, srv.handler(r), out)) match
+                None -> return
+                Some(a) -> close = put(out, r, a, srv.stopping)
+
+            if close then break
+
+        val answered = inbox.reqs.len() > 0
+
+        inbox.reqs.clear()
+
+        if !close
+            fed match
+                Err(e) ->
+                    out.extend(refusal(e).bytes)
+                    close = true
+                Ok(_) -> ()
+
+        if out.len() > 0
+            (await conn.write(out.view())) match
+                Err(_) -> return
+                Ok(_) -> ()
+
+        p.busy = false
+
+        if close
+            await linger(lp, conn)
+            return
+
+        if srv.stopping then return
+        if answered then deadline = lp.now() + srv.cfg.request_timeout
+end session
+
+// Run a handler's task to its answer, or to `None` when there is nobody to give one to, which drops
+// the task. One that answers without waiting costs a single step. For one that waits, `out` -- the
+// answers before it -- is written first, and the client is watched until the answer is ready.
+private async attend(srv: &Server, p: &Peer, t: Task[Response], out: Buf[u8]) -> Option[Response]
+    val bell = p.bell
+    val woken: &Fn() -> unit = () ->
+        bell.handler = true
+        bell.ring()
+
+    bell.handler = false
+
+    if step(t, woken) then return Some(await t)
+
+    if out.len() > 0
+        val sent = await p.conn.write(out.view())
+
+        out.clear()
+        if sent.is_err() then return None
+
+    val watching = watch(p)
+    var grace: Option[Timer] = None
+    defer drop_timer(srv.lp, grace)
+
+    bell.watch = true
+    bell.expired = false
+
+    loop
+        if bell.hung_up then return None
+
+        // Before the watch, so an answer that is ready is not lost to a client's end that arrived with it.
+        if bell.handler
+            bell.handler = false
+            if step(t, woken) then return Some(await t)
+
+        if bell.expired then return None
+
+        if bell.watch
+            bell.watch = false
+
+            step(watching, () ->
+                bell.watch = true
+                bell.ring())
+
+            if p.ended && grace.is_none()
+                grace = Some(srv.lp.after(srv.cfg.half_close_grace, (l) ->
+                    bell.expired = true
+                    bell.ring()))
+
+        await park((w) -> bell.arm(w))
+end attend
+
+private drop_timer(lp: &Loop[Uv], t: Option[Timer]) = t match
+    Some(it) -> lp.cancel(it)
+    None -> ()
+
+// The most a client may send ahead while a handler waits. Past it the rest is left in the kernel, and
+// the client's going is found out only by writing to it.
+private const EARLY_LIMIT: usize = 65536
+
+// Read what the client sends while a handler is waiting, until it ends or has sent enough.
+private async watch(p: &Peer)
+    while !p.ended && p.early.len() < EARLY_LIMIT
+        (await p.conn.read()) match
+            Ok(b) -> if b.len == 0 then p.ended = true else p.early.extend(b)
+            Err(_) ->
+                p.bell.hung_up = true
+                return
+
+private status_only(code: int) -> string =
+    s"HTTP/1.1 $code ${reason(code)}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+// A request the server will not serve: 400 with llhttp's reason, 413, or 431.
+private refusal(e: Refusal) -> string = e match
+    Malformed(f) ->
+        val body = f.reason + "\n"
+
+        s"HTTP/1.1 400 Bad Request\r\nContent-Length: ${body.bytes.len}\r\nConnection: close\r\n\r\n$body"
+    BodyTooLarge(_) -> status_only(413)
+    HeadTooLarge(_) -> status_only(431)

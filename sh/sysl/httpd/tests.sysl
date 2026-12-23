@@ -1,0 +1,472 @@
+module sh.sysl.httpd
+@tests
+
+// The library against handlers of the tests' own: what a handler is given, what is sent for what it
+// answers, and what becomes of one that waits. Each test serves on a port the kernel chooses, and its
+// clients are tasks on the same loop writing raw bytes over real sockets.
+
+import sh.sysl.kairos.{Loop, event_loop}
+import sh.sysl.kairos.uv.{Uv, uv, Connection}
+import sh.sysl.libuv
+import sh.sysl.libuv.ip4
+import sh.sysl.llhttp.Header
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_lossy
+import sysl.time.{Duration, millis}
+
+private struct Rig
+    io: &Uv
+    lp: &Loop[Uv]
+    srv: &Server
+
+// What the handler of `waits` saw: how many requests began to wait, were answered, and were dropped.
+private struct Seen
+    began: int
+    answered: int
+    ended: int
+
+private seen() -> &Seen = Seen(0, 0, 0)
+
+private rig(make: &Fn(&Loop[Uv]) -> Handler, cfg: Config = Config()) -> Rig
+    val io = uv()
+    val lp = event_loop(io)
+
+    Rig(io, lp, serve(io, lp, local(0), make(lp), cfg).expect("serving"))
+
+// A server whose `/wait?ms=N` answers after N milliseconds, and which answers its path to anything
+// else at once.
+private waiting_rig(s: &Seen, cfg: Config = Config()) -> Rig = rig((lp) -> (r) -> waits(lp, s, r), cfg)
+
+private async waits(lp: &Loop[Uv], s: &Seen, r: &Request) -> Response
+    if r.path != "/wait" then return response(200, r.path.bytes)
+
+    val ms = r.param("ms").unwrap_or("0")
+
+    s.began += 1
+    defer s.ended += 1
+
+    await lp.sleep(millis(if ms == "forever" then 3600000 else if ms == "long" then 200 else 50))
+    s.answered += 1
+    response(200, "waited".bytes)
+end waits
+
+private async now(r: Response) -> Response = r
+
+private local(port: int) -> libuv.Address = ip4("127.0.0.1", port).expect("a loopback address")
+
+private async dial(r: Rig) -> &Connection = (await r.io.connect(local(r.srv.port()))).expect("connected")
+
+private async send(c: &Connection, s: string)
+    (await c.write(s.bytes)).expect("written")
+
+private async drain(c: &Connection) -> string
+    val got: Buf[u8] = buf()
+
+    loop
+        (await c.read()) match
+            Ok(b) if b.len > 0 -> got.extend(b)
+            _ -> break
+
+    c.close()
+    from_utf8_lossy(got.view())
+
+private async take(c: &Connection, n: usize) -> string
+    val got: Buf[u8] = buf()
+
+    while got.len() < n
+        val b = (await c.read()).expect("bytes")
+
+        if b.len == 0 then break
+        got.extend(b)
+
+    from_utf8_lossy(got.view())
+
+private async exchange(r: Rig, request: []const u8) -> string
+    val c = await dial(r)
+
+    (await c.write(request)).expect("written")
+    await drain(c)
+
+private ask(r: Rig, request: string) -> string = r.lp.block_on(exchange(r, request.bytes)).expect("ran")
+
+private finish(r: Rig)
+    r.srv.shutdown()
+    r.lp.run()
+    assert_eq(r.srv.open(), 0)
+    assert(!r.io.on_loop().alive(), "nothing of the server is left on libuv's loop")
+
+private ok(body: string, close: bool = false) -> string =
+    s"HTTP/1.1 200 OK\r\nContent-Length: ${body.bytes.len}\r\n" +
+    (if close then "Connection: close\r\n" else "") + "\r\n" + body
+
+private get(target: string, close: bool = false) -> string =
+    s"GET $target HTTP/1.1\r\n" + (if close then "Connection: close\r\n\r\n" else "\r\n")
+
+private const FAILED: string = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+// ## What a handler is given
+
+private request_to(target: string) -> Request = Request("GET", target, buf(), [], 1, true)
+
+@test("the target is split into a path and a query, whichever form it is in")
+target_split()
+    val cases = [("/", "/", ""), ("/a/b?x=1&y=2", "/a/b", "x=1&y=2"), ("/a?", "/a", ""), ("/a?b?c", "/a", "b?c"),
+                 ("/r?to=http://h/p", "/r", "to=http://h/p"), ("http://h:80/a?q", "/a", "q"),
+                 ("http://h", "/", ""), ("http://h?q=/x", "/", "q=/x"), ("*", "*", "")]
+
+    for (target, path, query) in cases
+        val r = request_to(target)
+
+        assert_eq(r.path, path)
+        assert_eq(r.query, query)
+
+@test("the path is decoded as a path and a parameter as a form, and a malformed escape is None")
+decoding()
+    val r = request_to("/a%20b+c/%C3%A9?q=a+b%26c&empty=&bare&q=second&bad=%zz&%6Bey=v")
+
+    assert_eq(r.path, "/a%20b+c/%C3%A9")
+    assert_eq(r.decoded_path, Some("/a b+c/é"))
+    assert_eq(r.param("q"), Some("a b&c"))
+    assert_eq(r.param("empty"), Some(""))
+    assert_eq(r.param("bare"), Some(""))
+    assert_eq(r.param("key"), Some("v"))
+    assert_eq(r.param("bad"), None)
+    assert_eq(r.param("absent"), None)
+    assert_eq(request_to("/").param(""), Some(""))
+    assert_eq(request_to("/%f").decoded_path, None)
+    assert_eq(request_to("/%ff").decoded_path, None)
+
+@test("a handler is given the method, the target, every header and the whole body")
+request_arrives()
+    val kept: Buf[&Request] = buf()
+    val r = rig((lp) -> (q) ->
+        kept.push(q)
+        now(response(200)))
+
+    _ = ask(r, "PUT /p?q HTTP/1.1\r\nHost: h\r\nX-Two: 1\r\nx-two: 2\r\nContent-Length: 4\r\n\r\nbody" +
+               get("/next", true))
+
+    // Read after the connection has parsed another request and gone: they are the handler's own.
+    assert_eq(kept.len(), 2)
+    assert_eq(kept[0].method, "PUT")
+    assert_eq(kept[0].path, "/p")
+    assert_eq(kept[0].query, "q")
+    assert_eq(kept[0].header("HOST"), Some("h"))
+    assert_eq(kept[0].header("X-TWO"), Some("1"))
+    assert_eq(kept[0].header("absent"), None)
+    assert_eq(kept[0].headers.len(), 4)
+    assert_eq(kept[0].headers[2].name, "x-two")
+    assert_eq(from_utf8_lossy(kept[0].body), "body")
+    assert_eq(kept[1].target, "/next")
+    assert_eq(kept[1].body.len, 0)
+    finish(r)
+
+@test("bytes that are not UTF-8 in a header reach the handler replaced, so it can cut the text")
+not_utf8()
+    val r = rig((lp) -> (q) -> now(response(200, q.header("X").unwrap_or("none").bytes)))
+    val request: Buf[u8] = buf()
+
+    request.extend("GET / HTTP/1.1\r\nConnection: close\r\nX: a".bytes)
+    request.push(255)
+    request.extend("b\r\n\r\n".bytes)
+    assert_eq(r.lp.block_on(exchange(r, request.view())).expect("ran"), ok("a\u{FFFD}b", true))
+    finish(r)
+
+// ## What is sent for an answer
+
+private answered(answer: Response, method: string = "GET") -> string
+    val r = rig((lp) -> (q) -> now(answer))
+    val got = ask(r, s"$method / HTTP/1.1\r\nConnection: close\r\n\r\n")
+
+    finish(r)
+    got
+
+@test("an answer's headers are sent in order, after the server's own framing")
+answer_headers()
+    assert_eq(answered(text("no\n", 404).header("X-A", "1").header("X-A", "2")),
+              "HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\nConnection: close\r\n" +
+              "Content-Type: text/plain; charset=utf-8\r\nX-A: 1\r\nX-A: 2\r\n\r\nno\n")
+
+@test("a handler's own framing headers are left out")
+framing_is_the_servers()
+    assert_eq(answered(response(200, "abc".bytes).header("content-length", "9")
+                           .header("Transfer-Encoding", "chunked").header("Connection", "keep-alive")),
+              ok("abc", true))
+
+@test("a handler's Connection: close ends the connection after its answer")
+handler_closes()
+    val r = rig((lp) -> (q) -> now(response(200, "bye".bytes).header("connection", "Close")))
+
+    assert_eq(ask(r, get("/") + get("/")), ok("bye", true))
+    finish(r)
+
+@test("adding a header leaves the answer it was added to alone")
+header_copies()
+    val base = response(200)
+
+    _ = base.header("X", "1")
+    assert_eq(base.headers.len(), 0)
+
+@test("HEAD is told the length and sent no body; 204 and 304 have neither")
+bodiless()
+    assert_eq(answered(response(200, "abc".bytes), "HEAD"),
+              "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
+    assert_eq(answered(response(204, "abc".bytes)), "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+    assert_eq(answered(response(304, "abc".bytes)), "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n")
+
+@test("an answer that cannot be sent is a 500: a value that would split it, a bad name, a bad status")
+unsendable()
+    for v in ["a\r\nSet-Cookie: x=1", "a\nb", "a\rb", "a\0b"]
+        assert_eq(answered(response(200, "x".bytes).header("Location", v)), FAILED)
+
+    for n in ["", "a b", "a:b", "a\r\nb", "é"]
+        assert_eq(answered(response(200).header(n, "v")), FAILED)
+
+    for s in [0, 101, 199, 1000]
+        assert_eq(answered(response(s)), FAILED)
+
+@test("a request to upgrade is answered as HTTP, and the connection closes")
+upgrade_declined()
+    val s = seen()
+    val r = waiting_rig(s)
+
+    assert_eq(ask(r, "GET /up HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"), ok("/up", true))
+    finish(r)
+
+// ## A handler that waits
+
+private struct Flag
+    set: bool
+
+private async wait_client(r: Rig, done: &Flag)
+    assert_eq(await exchange(r, get("/wait?ms=long", true).bytes), ok("waited", true))
+    done.set = true
+
+private async twenty_quick(r: Rig)
+    val c = await dial(r)
+
+    for i in 0..<20
+        await send(c, get("/quick"))
+        assert_eq(await take(c, ok("/quick").bytes.len), ok("/quick"))
+
+    c.close()
+
+@test("a waiting handler holds up no other connection")
+waits_alone()
+    val s = seen()
+    val r = waiting_rig(s)
+    val done: &Flag = Flag(false)
+
+    r.lp.spawn(wait_client(r, done))
+
+    r.lp.block_on(twenty_quick(r)).expect("ran")
+
+    assert_eq(s.began, 1)
+    assert(!done.set, "twenty requests were answered while the first one waited")
+    finish(r)
+    assert(done.set, "the waiting request was answered, the shutdown having let it finish")
+
+@test("answers before a waiting one are sent before the wait, and requests after it are answered in order")
+wait_in_a_pipeline()
+    val s = seen()
+    val r = waiting_rig(s)
+
+    r.lp.block_on(pipeline_client(r, s)).expect("ran")
+    finish(r)
+
+private async pipeline_client(r: Rig, s: &Seen)
+    val c = await dial(r)
+
+    await send(c, get("/first") + get("/wait?ms=long") + get("/third"))
+    assert_eq(await take(c, ok("/first").bytes.len), ok("/first"))
+    assert_eq(s.answered, 0)
+
+    // Sent, and read by the server, while the handler waits.
+    await send(c, "GET /fou")
+    await r.lp.sleep(millis(20))
+    await send(c, "rth HTTP/1.1\r\n\r\n")
+    assert_eq(s.answered, 0)
+    await send(c, get("/last", true))
+    assert_eq(await drain(c), ok("waited") + ok("/third") + ok("/fourth") + ok("/last", true))
+end pipeline_client
+
+@test("more than is read ahead of a waiting handler still arrives whole")
+large_early()
+    val s = seen()
+    val r = rig((lp) -> (q) -> length_or_wait(lp, s, q))
+    val body: Buf[u8] = buf()
+
+    for i in 0..<400000 do body.push(120)
+
+    assert_eq(ask(r, get("/wait") + "POST /len HTTP/1.1\r\nConnection: close\r\nContent-Length: 400000\r\n\r\n" +
+                     from_utf8_lossy(body.view())),
+              ok("waited") + ok("400000", true))
+    finish(r)
+
+private async length_or_wait(lp: &Loop[Uv], s: &Seen, q: &Request) -> Response =
+    if q.path == "/len" then response(200, q.body.len.to_string().bytes) else await waits(lp, s, q)
+
+private async leave_waiting(r: Rig, s: &Seen, request: string)
+    val c = await dial(r)
+
+    await send(c, request)
+    while s.began == 0 do await r.lp.sleep(millis(1))
+    c.close()
+
+private async until_empty(r: Rig)
+    while r.srv.open() > 0 do await r.lp.sleep(millis(5))
+
+@test("a client that goes while its handler waits has the handler dropped, and nothing is left of it")
+client_leaves()
+    val s = seen()
+    val r = waiting_rig(s, Config(half_close_grace = millis(50)))
+    val start = r.io.now()
+
+    r.lp.block_on(leave_waiting(r, s, get("/wait?ms=forever"))).expect("ran")
+    r.lp.block_on(until_empty(r)).expect("ran")
+
+    assert(r.io.now() - start < millis(1000), "found out at once, not when the handler was done")
+    assert_eq(s.ended, 1)
+    assert_eq(s.answered, 0)
+    assert_eq(ask(r, get("/still", true)), ok("/still", true))
+    finish(r)
+
+@test("a client that goes having sent another request has its waiting handler dropped too")
+client_leaves_pipelined()
+    val s = seen()
+    val r = waiting_rig(s, Config(half_close_grace = millis(50)))
+
+    r.lp.block_on(leave_waiting(r, s, get("/wait?ms=forever") + get("/next"))).expect("ran")
+    r.lp.block_on(until_empty(r)).expect("ran")
+    assert_eq(s.ended, 1)
+    assert_eq(s.answered, 0)
+    finish(r)
+
+private async half_close(r: Rig, request: string) -> string
+    val c = await dial(r)
+
+    await send(c, request)
+    (await c.shutdown()).expect("half closed")
+    await drain(c)
+
+@test("a client that has only closed its sending half gets an answer that is ready within the grace")
+half_closed()
+    val s = seen()
+    val r = waiting_rig(s)
+
+    assert_eq(r.lp.block_on(half_close(r, get("/wait") + get("/b"))).expect("ran"), ok("waited") + ok("/b"))
+    assert_eq(r.lp.block_on(half_close(r, get("/wait") + get("/wait"))).expect("ran"), ok("waited") + ok("waited"))
+    finish(r)
+
+@test("and none past it")
+half_closed_too_long()
+    val s = seen()
+    val r = waiting_rig(s, Config(half_close_grace = millis(30)))
+
+    assert_eq(r.lp.block_on(half_close(r, get("/wait?ms=forever"))).expect("ran"), "")
+    assert_eq(s.ended, 1)
+    finish(r)
+
+// ## Listening
+
+@test("a second server on a taken port is AddressInUse, and the next port will do")
+port_taken()
+    val r = waiting_rig(seen())
+    val again = serve(r.io, r.lp, local(r.srv.port()), (q) -> now(response(200)))
+
+    assert(again.is_err())
+    assert_eq(again.err(), Some(AddressInUse))
+    assert_eq(AddressInUse.to_string(), "the address is already in use")
+
+    val other = serve(r.io, r.lp, local(0), (q) -> now(response(200))).expect("another port")
+
+    assert(other.port() != r.srv.port())
+    assert_eq(ask(r, get("/first", true)), ok("/first", true))
+    other.shutdown()
+    finish(r)
+
+@test("an address that is not this machine's fails, and not as a taken one")
+address_not_ours()
+    val io = uv()
+    val lp = event_loop(io)
+
+    serve(io, lp, ip4("192.0.2.1", 0).expect("an address"), (q) -> now(response(200))) match
+        Err(Failed(e)) -> assert_eq(e.code, libuv.EADDRNOTAVAIL)
+        _ -> assert(false, "a documentation address cannot be listened on")
+
+// ## Ending
+
+private async then_shutdown(r: Rig, s: &Seen, stop: bool)
+    while s.began == 0 do await r.lp.sleep(millis(1))
+    if stop then r.srv.stop() else r.srv.shutdown()
+
+private ended_by(cfg: Config, stop: bool) -> Duration
+    val s = seen()
+    val r = waiting_rig(s, cfg)
+    val start = r.io.now()
+
+    r.lp.spawn(then_shutdown(r, s, stop))
+    assert_eq(ask(r, get("/wait?ms=forever")), "")
+
+    val took = r.io.now() - start
+
+    assert_eq(s.ended, 1)
+    finish(r)
+    took
+end ended_by
+
+@test("a shutdown lets a waiting handler go on for its grace and no longer")
+shutdown_grace()
+    val took = ended_by(Config(shutdown_grace = millis(100)), false)
+
+    assert(took >= millis(100), "the handler had its grace")
+    assert(took < millis(1000), "and not much longer")
+
+@test("stop drops a waiting handler at once")
+stop_now()
+    assert(ended_by(Config(), true) < millis(1000), "nothing waited for the grace")
+
+@test("stop reaches a handler whose client has sent more than is read ahead of it")
+stop_unwatched()
+    val s = seen()
+    val r = waiting_rig(s)
+
+    r.lp.spawn(then_shutdown_later(r))
+    r.lp.block_on(flood(r)).expect("ran")
+    assert_eq(s.ended, 1)
+    finish(r)
+
+private async then_shutdown_later(r: Rig)
+    await r.lp.sleep(millis(100))
+    r.srv.stop()
+
+private async flood(r: Rig)
+    val c = await dial(r)
+
+    await send(c, get("/wait?ms=forever"))
+    _ = await c.write(from_utf8_lossy([120; 300000]).bytes)
+    _ = await drain(c)
+    await until_empty(r)
+
+@test("a shutdown ends when the last answer does, and does not sit out the grace")
+shutdown_prompt()
+    val s = seen()
+    val r = waiting_rig(s, Config(shutdown_grace = millis(60000)))
+    val start = r.io.now()
+
+    r.lp.spawn(then_shutdown(r, s, false))
+    assert_eq(ask(r, get("/wait")), ok("waited", true))
+    finish(r)
+    assert(r.io.now() - start < millis(5000), "the loop ended with the last connection")
+
+@test("a handler can shut its own server down, and its answer is still sent")
+shutdown_from_a_handler()
+    val held: Buf[&Server] = buf()
+    val r = rig((lp) -> (q) ->
+        held[0].shutdown()
+        now(response(200, "bye".bytes)))
+
+    held.push(r.srv)
+    assert_eq(ask(r, get("/quit")), ok("bye", true))
+    held.clear()
+    finish(r)
